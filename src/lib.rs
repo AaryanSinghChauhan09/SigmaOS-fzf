@@ -1,445 +1,276 @@
-//! fzf — FZF fuzzy finder — fuzzy match scoring, stdin filter, ranked output
+//! FZF-style fuzzy finder for SigmaOS.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Ranks lines against a query using subsequence matching with positional
+//! bonuses (boundaries, consecutive runs) and gap penalties, in the spirit of
+//! fzf's V1 scoring. Supports smart-case fuzzy, exact substring, and prefix
+//! modes. Pure functions over string slices — no TTY, no external deps.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
-/// Errors raised by this component.
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+/// Match algorithm selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MatchMode {
+    /// Subsequence fuzzy match with bonus/penalty scoring (fzf default).
+    #[default]
+    Fuzzy,
+    /// Case-insensitive substring match.
+    Exact,
+    /// Case-insensitive prefix match.
+    Prefix,
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
+// Scoring constants (fzf-V1-inspired magnitudes).
+const SCORE_MATCH: i64 = 16;
+const BONUS_BOUNDARY: i64 = 8;
+const BONUS_CONSECUTIVE: i64 = 4;
+const PENALTY_GAP_START: i64 = -3;
+const PENALTY_GAP_EXT: i64 = -1;
+const NEG: i64 = i64::MIN / 4;
 
-/// The lifecycle contract every SigmaOS component fulfils.
+/// One ranked result: index into the input lines and its score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ranked {
+    pub index: usize,
+    pub score: i64,
+}
+
+/// Smart-case rule (fzf behaviour): an all-lowercase pattern matches
+/// case-insensitively; any uppercase makes the whole pattern case-sensitive.
+fn case_sensitive(pattern: &str) -> bool {
+    pattern.chars().any(|c| c.is_uppercase())
+}
+
+fn chars_eq(a: char, b: char, sensitive: bool) -> bool {
+    if sensitive {
+        a == b
+    } else {
+        a.to_lowercase().eq(b.to_lowercase())
+    }
+}
+
+/// True when text position `j` begins a "word": start of string, after a
+/// non-alphanumeric separator, or a camelCase hump.
+fn is_boundary(text: &[char], j: usize) -> bool {
+    if j == 0 {
+        return true;
+    }
+    let prev = text[j - 1];
+    let cur = text[j];
+    !prev.is_alphanumeric() || (prev.is_lowercase() && cur.is_uppercase())
+}
+
+/// Fuzzy subsequence score via DP. Returns None when `pattern` is not a
+/// subsequence of `text`. Score is higher = better.
 ///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
-}
-
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
+/// `B[i][j]` = best score with pattern[i] matched exactly at text[j].
+/// `E[i][j]` = best score for pattern[..=i] inside text[..=j] with trailing
+/// gaps unpunished (equivalent to max over k<=j of B[i][k]).
+/// Internal gaps cost PENALTY_GAP_START + PENALTY_GAP_EXT per extra char.
+pub fn fuzzy_score(pattern: &str, text: &str) -> Option<i64> {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    if p.is_empty() {
+        return Some(0);
     }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
+    if p.len() > t.len() {
+        return None;
     }
+    let sensitive = case_sensitive(pattern);
+    let m = p.len();
+    let n = t.len();
 
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
+    // Previous row state: only exact-end scores are needed — transitions
+    // penalize gaps from the true last-match position.
+    let mut prev_b = vec![NEG; n]; // B[i-1][*]
+
+    for (i, &pc) in p.iter().enumerate() {
+        let mut e = vec![NEG; n];
+        let mut b = vec![NEG; n];
+        // Running max of (B[i-1][k] - GAP_EXT*k) over k <= j-2 — the gap
+        // penalty depends on the *exact* last-match position k, so only
+        // exact-end scores B are eligible transition sources.
+        let mut run_max = NEG;
+        for j in 0..n {
+            if chars_eq(pc, t[j], sensitive) {
+                let mut best = NEG;
+                if i == 0 {
+                    best = 0;
+                } else {
+                    // Consecutive: previous pattern char at j-1.
+                    if j > 0 && prev_b[j - 1] > NEG / 2 {
+                        best = best.max(prev_b[j - 1] + BONUS_CONSECUTIVE);
+                    }
+                    if j >= 2 && run_max > NEG / 2 {
+                        best = best.max(
+                            run_max + PENALTY_GAP_EXT * j as i64 - 2 * PENALTY_GAP_EXT
+                                + PENALTY_GAP_START,
+                        );
+                    }
+                }
+                if best > NEG / 2 {
+                    let mut s = best + SCORE_MATCH;
+                    if is_boundary(&t, j) {
+                        s += BONUS_BOUNDARY;
+                    }
+                    b[j] = s;
+                }
+            }
+            e[j] = if j == 0 { b[0] } else { e[j - 1].max(b[j]) };
+            // Extend the window to k = j-1 for the next column (eligible when
+            // scanning column j+1, which requires k <= j-1).
+            if i > 0 && j >= 1 {
+                let k = j - 1;
+                let cand = prev_b[k].saturating_sub(PENALTY_GAP_EXT * k as i64);
+                run_max = run_max.max(cand);
+            }
         }
-        Ok(())
+        if i == m - 1 {
+            // Trailing gaps free → E is the final score.
+            return if e[n - 1] > NEG / 2 {
+                Some(e[n - 1])
+            } else {
+                None
+            };
+        }
+        prev_b = b;
     }
+    None
+}
 
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
+/// Exact substring score: longer texts score lower; earlier match scores
+/// higher. Returns None when `pattern` is not a substring of `text`.
+pub fn exact_score(pattern: &str, text: &str) -> Option<i64> {
+    let sensitive = case_sensitive(pattern);
+    let hay: Vec<char> = text.chars().collect();
+    let needle: Vec<char> = pattern.chars().collect();
+    if needle.is_empty() {
+        return Some(0);
     }
+    if needle.len() > hay.len() {
+        return None;
+    }
+    for start in 0..=hay.len() - needle.len() {
+        if (0..needle.len()).all(|k| chars_eq(needle[k], hay[start + k], sensitive)) {
+            let pos_bonus = (hay.len() - needle.len() - start) as i64;
+            let len_penalty = (hay.len() - needle.len()) as i64;
+            return Some(1000 - len_penalty * 2 - pos_bonus);
+        }
+    }
+    None
+}
 
-    fn is_ready(&self) -> bool {
-        self.initialised
+/// Prefix score: match must start at position 0.
+pub fn prefix_score(pattern: &str, text: &str) -> Option<i64> {
+    let sensitive = case_sensitive(pattern);
+    let t: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    if p.len() > t.len() {
+        return None;
+    }
+    if (0..p.len()).all(|k| chars_eq(p[k], t[k], sensitive)) {
+        Some(1000 - (t.len() - p.len()) as i64)
+    } else {
+        None
     }
 }
 
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
+/// Scores one line under the given mode.
+pub fn score_line(pattern: &str, text: &str, mode: MatchMode) -> Option<i64> {
+    match mode {
+        MatchMode::Fuzzy => fuzzy_score(pattern, text),
+        MatchMode::Exact => exact_score(pattern, text),
+        MatchMode::Prefix => prefix_score(pattern, text),
+    }
+}
+
+/// Ranks `lines` against `pattern`, best first.
 ///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
-            }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
-                }
-            }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
-        }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
-    }
-
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
-            }
-        }
-        Ok(())
-    }
-
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+/// Ties break on shorter text, then original line order (stable). An empty
+/// pattern ranks all lines equally in input order. Returns at most `limit`
+/// entries (0 = unlimited).
+pub fn rank<'a, I>(pattern: &str, mode: MatchMode, lines: I, limit: usize) -> Vec<Ranked>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut scored: Vec<(usize, i64, usize)> = Vec::new();
+    for (idx, line) in lines.into_iter().enumerate() {
+        if let Some(s) = score_line(pattern, line, mode) {
+            scored.push((idx, s, line.chars().count()));
         }
     }
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)).then(a.0.cmp(&b.0)));
+    if limit > 0 {
+        scored.truncate(limit);
+    }
+    scored
+        .into_iter()
+        .map(|(index, score, _)| Ranked { index, score })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Arrange-Act-Assert
     #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
+    fn subsequence_required() {
+        assert!(fuzzy_score("abc", "axbxc").is_some());
+        assert!(fuzzy_score("abc", "acb").is_none());
+        assert!(fuzzy_score("toolong", "short").is_none());
     }
 
     #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
+    fn consecutive_beats_scattered() {
+        let consec = fuzzy_score("abc", "xxabcxx").unwrap();
+        let scattered = fuzzy_score("abc", "axbxcx").unwrap();
+        assert!(consec > scattered, "{consec} vs {scattered}");
     }
 
     #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
+    fn boundary_bonus() {
+        let boundary = fuzzy_score("fb", "foo/bar").unwrap();
+        let mid = fuzzy_score("fb", "afbxcb").unwrap();
+        assert!(boundary > mid);
     }
 
     #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
+    fn smart_case() {
+        // all-lowercase pattern → case-insensitive
+        assert!(fuzzy_score("fb", "FooBar").is_some());
+        // uppercase in pattern → case-sensitive
+        assert!(fuzzy_score("FB", "foobar").is_none());
+        assert!(fuzzy_score("FB", "FooBar").is_some());
     }
 
     #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
+    fn camel_boundary() {
+        // 'B' in FooBar is a camel hump → boundary bonus
+        let camel = fuzzy_score("b", "FooBar").unwrap();
+        let plain = fuzzy_score("b", "fooxbar").unwrap();
+        assert!(camel > plain);
     }
 
     #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
+    fn exact_and_prefix() {
+        assert!(exact_score("oo", "foo").is_some());
+        assert!(exact_score("zz", "foo").is_none());
+        assert!(prefix_score("fo", "foo").is_some());
+        assert!(prefix_score("oo", "foo").is_none());
     }
 
     #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
+    fn rank_orders_and_limits() {
+        let lines = ["foo/bar", "baz", "foo_baz", "qux"];
+        let r = rank("fb", MatchMode::Fuzzy, lines.iter().copied(), 0);
+        assert_eq!(r[0].index, 0); // "foo/bar" — boundary match on 'b'
+        let r2 = rank("fb", MatchMode::Fuzzy, lines.iter().copied(), 1);
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].index, 0);
     }
 
     #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
+    fn empty_pattern_keeps_order() {
+        let lines = ["c", "a", "b"];
+        let r = rank("", MatchMode::Fuzzy, lines.iter().copied(), 0);
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0].index, 0);
     }
 }

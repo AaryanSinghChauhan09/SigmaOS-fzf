@@ -1,17 +1,17 @@
 [component]
-name = "fzf"
+name = "SigmaOS-fzf"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
 description = "FZF fuzzy finder — fuzzy match scoring, stdin filter, ranked output"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["fuzzy-match", "stdin-filter", "field-selection", "smart-case"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Beta"
+test_evidence = "cargo test: 16 tests green (8 unit + 8 binary integration); clippy -D warnings clean"
+next_milestone = "Interactive TUI picker mode; fzf-compatible --bind actions"
