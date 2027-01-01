@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! FZF-style fuzzy finder for SigmaOS.
 //!
 //! Ranks lines against a query using subsequence matching with positional

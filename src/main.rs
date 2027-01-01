@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! sigmaos-fzf — FZF-style fuzzy finder CLI.
 //!
 //! Reads lines on stdin, ranks them against a query, prints matches best-first.
