@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: FZF fuzzy finder — fuzzy match scoring, stdin filter, ranked output
- FZF fuzzy finder — fuzzy match scoring, stdin filter, ranked output
+ SigmaOS component: FZF fuzzy finder — fuzzy match scoring, stdin filter, ranked output
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
